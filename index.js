@@ -13,8 +13,41 @@ const VERIFY_TOKEN = process.env.VERIFY_TOKEN;         // you make this up yours
 const PAGE_ACCESS_TOKEN = process.env.PAGE_ACCESS_TOKEN; // from Facebook Developer dashboard
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY; // from console.anthropic.com
 
-// Simple in-memory store of conversation history per user (fine for testing only)
+// Simple in-memory store per user (fine for testing only)
+// Each entry looks like: { history: [...], handedOff: bool, handoffAt: timestamp|null }
 const conversations = {};
+
+// Phrases that trigger a human handoff (checked case-insensitively, as a substring match)
+const HANDOFF_TRIGGERS = [
+  'talk to a human',
+  'talk to human',
+  'human agent',
+  'speak to a person',
+  'speak to an agent',
+  'real person',
+  'customer service',
+  'pakausapin',
+  'kausapin ko',
+  'gusto kong kausapin',
+  'tao na lang',
+  'may tao ba',
+];
+
+// How long a handoff lasts before the bot auto-resumes replying (safety net,
+// in case a message is missed). 60 minutes here.
+const HANDOFF_TIMEOUT_MS = 60 * 60 * 1000;
+
+function getConversation(senderId) {
+  if (!conversations[senderId]) {
+    conversations[senderId] = { history: [], handedOff: false, handoffAt: null };
+  }
+  return conversations[senderId];
+}
+
+function checkHandoffTrigger(userText) {
+  const lower = userText.toLowerCase();
+  return HANDOFF_TRIGGERS.some((phrase) => lower.includes(phrase));
+}
 
 // -----------------------------------------------
 // 1. Webhook verification (Facebook calls this once when you set up the webhook)
@@ -53,6 +86,39 @@ app.post('/webhook', async (req, res) => {
         const userText = event.message.text;
         console.log(`Message from ${senderId}: ${userText}`);
 
+        const convo = getConversation(senderId);
+
+        // If already handed off, check whether the timeout has expired
+        if (convo.handedOff) {
+          const elapsed = Date.now() - convo.handoffAt;
+          if (elapsed > HANDOFF_TIMEOUT_MS) {
+            console.log(`Handoff expired for ${senderId} - resuming bot replies.`);
+            convo.handedOff = false;
+            convo.handoffAt = null;
+          } else {
+            // Still in human-handled mode: log it clearly, don't auto-reply.
+            // Reply manually via the Page's own Messenger inbox (Meta Business Suite).
+            console.log(`🚨 [HANDED OFF - awaiting human reply] ${senderId}: ${userText}`);
+            continue;
+          }
+        }
+
+        // Check if this message is requesting a human
+        if (checkHandoffTrigger(userText)) {
+          convo.handedOff = true;
+          convo.handoffAt = Date.now();
+          console.log(`🚨 HUMAN HANDOFF REQUESTED by ${senderId}`);
+          try {
+            await sendMessage(
+              senderId,
+              "Sure thing! I'll get a real team member to assist you shortly. 😊"
+            );
+          } catch (err) {
+            console.error('Error sending handoff confirmation:', err.message);
+          }
+          continue;
+        }
+
         try {
           const replyText = await getClaudeReply(senderId, userText);
           await sendMessage(senderId, replyText);
@@ -72,12 +138,10 @@ app.post('/webhook', async (req, res) => {
 // 3. Ask Claude for a reply
 // -----------------------------------------------
 async function getClaudeReply(senderId, userText) {
-  if (!conversations[senderId]) {
-    conversations[senderId] = [];
-  }
+  const convo = getConversation(senderId);
 
   // Add the new user message to this user's history
-  conversations[senderId].push({ role: 'user', content: userText });
+  convo.history.push({ role: 'user', content: userText });
 
   // EDIT THIS: this is where you put the business's info, tone, FAQs, policies
   const SYSTEM_PROMPT = `
@@ -157,7 +221,7 @@ IMPORTANT RULES:
       model: 'claude-sonnet-4-6',
       max_tokens: 300,
       system: SYSTEM_PROMPT,
-      messages: conversations[senderId],
+      messages: convo.history,
     },
     {
       headers: {
@@ -174,11 +238,11 @@ IMPORTANT RULES:
     .join('\n');
 
   // Save Claude's reply into history too, so it remembers the conversation
-  conversations[senderId].push({ role: 'assistant', content: replyText });
+  convo.history.push({ role: 'assistant', content: replyText });
 
   // Keep history from growing forever (last 10 messages is plenty for testing)
-  if (conversations[senderId].length > 10) {
-    conversations[senderId] = conversations[senderId].slice(-10);
+  if (convo.history.length > 10) {
+    convo.history = convo.history.slice(-10);
   }
 
   return replyText;
