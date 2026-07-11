@@ -24,10 +24,16 @@ app.get('/webhook', (req, res) => {
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
+  console.log('Verification attempt received.');
+  console.log('  mode:', mode);
+  console.log('  token received:', token);
+  console.log('  token expected:', VERIFY_TOKEN);
+
   if (mode === 'subscribe' && token === VERIFY_TOKEN) {
-    console.log('Webhook verified.');
+    console.log('Webhook verified successfully.');
     res.status(200).send(challenge);
   } else {
+    console.log('Webhook verification FAILED - token or mode mismatch.');
     res.sendStatus(403);
   }
 });
