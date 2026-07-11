@@ -1,0 +1,14 @@
+{
+  "name": "messenger-claude-bot",
+  "version": "1.0.0",
+  "description": "Minimal Messenger bot powered by Claude, for testing",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "axios": "^1.7.2",
+    "dotenv": "^16.4.5"
+  }
+}
