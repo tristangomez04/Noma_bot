@@ -120,6 +120,7 @@ app.post('/webhook', async (req, res) => {
         }
 
         try {
+          await sendTypingIndicator(senderId, 'typing_on');
           const replyText = await getClaudeReply(senderId, userText);
           await sendMessage(senderId, replyText);
         } catch (err) {
@@ -259,6 +260,23 @@ async function sendMessage(senderId, text) {
       message: { text },
     }
   );
+}
+
+// Shows/hides the "..." typing bubble in Messenger.
+// action must be 'typing_on' or 'typing_off'
+async function sendTypingIndicator(senderId, action) {
+  try {
+    await axios.post(
+      `https://graph.facebook.com/v20.0/me/messages?access_token=${PAGE_ACCESS_TOKEN}`,
+      {
+        recipient: { id: senderId },
+        sender_action: action,
+      }
+    );
+  } catch (err) {
+    // Not critical if this fails - just log it, don't break the whole flow
+    console.error('Error sending typing indicator:', err.message);
+  }
 }
 
 // -----------------------------------------------
