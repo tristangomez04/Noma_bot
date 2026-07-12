@@ -69,7 +69,8 @@ async function sendAdminAlert(message) {
       }
     );
   } catch (err) {
-    console.error('Error sending Telegram alert:', err.message);
+    const details = err.response ? JSON.stringify(err.response.data) : err.message;
+    console.error('Error sending Telegram alert:', details);
   }
 }
 
