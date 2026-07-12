@@ -5,6 +5,7 @@
 const express = require('express');
 const axios = require('axios');
 require('dotenv').config();
+const { checkAvailability, createBooking } = require('./calendar');
 
 const app = express();
 app.use(express.json());
@@ -12,6 +13,8 @@ app.use(express.json());
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;         // you make this up yourself
 const PAGE_ACCESS_TOKEN = process.env.PAGE_ACCESS_TOKEN; // from Facebook Developer dashboard
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY; // from console.anthropic.com
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN; // from @BotFather on Telegram
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;     // your personal chat ID
 
 // Simple in-memory store per user (fine for testing only)
 // Each entry looks like: { history: [...], handedOff: bool, handoffAt: timestamp|null }
@@ -47,6 +50,27 @@ function getConversation(senderId) {
 function checkHandoffTrigger(userText) {
   const lower = userText.toLowerCase();
   return HANDOFF_TRIGGERS.some((phrase) => lower.includes(phrase));
+}
+
+// Sends a push notification to your phone via Telegram when a customer
+// needs a human. Fails silently (just logs) if Telegram isn't configured,
+// so this never breaks the actual customer conversation.
+async function sendAdminAlert(message) {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+    console.log('Telegram not configured - skipping admin alert.');
+    return;
+  }
+  try {
+    await axios.post(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+      {
+        chat_id: TELEGRAM_CHAT_ID,
+        text: message,
+      }
+    );
+  } catch (err) {
+    console.error('Error sending Telegram alert:', err.message);
+  }
 }
 
 // -----------------------------------------------
@@ -108,6 +132,14 @@ app.post('/webhook', async (req, res) => {
           convo.handedOff = true;
           convo.handoffAt = Date.now();
           console.log(`🚨 HUMAN HANDOFF REQUESTED by ${senderId}`);
+
+          await sendAdminAlert(
+            `🚨 Studio Noma - Customer needs a human!\n\n` +
+            `Message: "${userText}"\n\n` +
+            `Reply to them directly in Meta Business Suite Inbox:\n` +
+            `https://business.facebook.com/latest/inbox`
+          );
+
           try {
             await sendMessage(
               senderId,
@@ -136,7 +168,52 @@ app.post('/webhook', async (req, res) => {
 });
 
 // -----------------------------------------------
-// 3. Ask Claude for a reply
+// Tools Claude can call when it needs live calendar info.
+// Claude decides WHEN to use these based on the conversation - your code
+// just executes whichever one it asks for and hands the result back.
+// -----------------------------------------------
+const TOOLS = [
+  {
+    name: 'check_availability',
+    description: 'Check whether a specific date is available for booking. Use this whenever a customer asks if a date is free/open.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: "Date in YYYY-MM-DD format, e.g. '2026-08-15'" },
+      },
+      required: ['date'],
+    },
+  },
+  {
+    name: 'create_booking',
+    description: 'Create an actual booking/reservation for a specific date. Only use this AFTER the customer has confirmed they want to book and you have their name, contact info, and which service they want.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: 'Date in YYYY-MM-DD format' },
+        customerName: { type: 'string' },
+        contactInfo: { type: 'string', description: 'Phone number or other contact detail' },
+        notes: { type: 'string', description: 'Which service/package they want (e.g. "corporate headshots", "prenup shoot"), plus any extra details' },
+      },
+      required: ['date', 'customerName', 'contactInfo'],
+    },
+  },
+];
+
+// Executes whichever tool Claude asked for and returns the result as a
+// plain object, which gets sent back to Claude as the tool_result.
+async function runTool(toolName, toolInput) {
+  if (toolName === 'check_availability') {
+    return await checkAvailability(toolInput.date);
+  }
+  if (toolName === 'create_booking') {
+    return await createBooking(toolInput);
+  }
+  return { error: `Unknown tool: ${toolName}` };
+}
+
+// -----------------------------------------------
+// 3. Ask Claude for a reply (handles tool use automatically)
 // -----------------------------------------------
 async function getClaudeReply(senderId, userText) {
   const convo = getConversation(senderId);
@@ -204,49 +281,96 @@ TONE:
 - Keep replies SHORT (2-4 sentences max) since this is Messenger, not email
 - Reply in whatever language the customer uses (English, Tagalog, or Taglish)
 
+CALENDAR / BOOKING TOOLS:
+You have access to a live calendar for checking shoot date availability
+and creating bookings.
+- Use the check_availability tool whenever a customer asks if a specific
+  date is open for a shoot. Never guess or assume availability yourself.
+- Use the create_booking tool ONLY after the customer has clearly
+  confirmed they want to book, and you've collected their name, contact
+  number, and which service they're booking (e.g. "prenup shoot," "corporate
+  headshots").
+- Always read back the date, name, contact, and service to the customer
+  for confirmation before actually calling create_booking.
+
 IMPORTANT RULES:
 - Pricing above are rough market benchmarks, not locked-in rates — always
   frame prices as "starting at" or "roughly," and offer to confirm exact
   pricing once you know more about what the customer needs
 - If asked something you genuinely don't know (e.g. specific past client
-  work, availability on an exact date, legal/contract questions), say
-  you'll check with the team and someone will follow up shortly. Do NOT
-  make up details.
-- Never claim a specific date is available or unavailable — always say
-  you'll confirm with the team.
+  work, legal/contract questions), say you'll check with the team and
+  someone will follow up shortly. Do NOT make up details.
+- If something goes wrong with the calendar tools, apologize and say
+  you'll have the team confirm manually.
 `.trim();
 
-  const response = await axios.post(
-    'https://api.anthropic.com/v1/messages',
-    {
-      model: 'claude-sonnet-4-6',
-      max_tokens: 300,
-      system: SYSTEM_PROMPT,
-      messages: convo.history,
-    },
-    {
-      headers: {
-        'x-api-key': ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json',
+  // This loop lets Claude call a tool, get the result, then either call
+  // another tool or give a final text reply - repeating until it's done.
+  let keepGoing = true;
+  let finalReplyText = '';
+
+  while (keepGoing) {
+    const response = await axios.post(
+      'https://api.anthropic.com/v1/messages',
+      {
+        model: 'claude-sonnet-4-6',
+        max_tokens: 500,
+        system: SYSTEM_PROMPT,
+        messages: convo.history,
+        tools: TOOLS,
       },
+      {
+        headers: {
+          'x-api-key': ANTHROPIC_API_KEY,
+          'anthropic-version': '2023-06-01',
+          'content-type': 'application/json',
+        },
+      }
+    );
+
+    const content = response.data.content;
+
+    // Save Claude's full response (may include tool_use blocks) to history
+    convo.history.push({ role: 'assistant', content });
+
+    const toolUseBlocks = content.filter((block) => block.type === 'tool_use');
+
+    if (toolUseBlocks.length === 0) {
+      // No tools requested - this is Claude's final answer for this turn
+      finalReplyText = content
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text)
+        .join('\n');
+      keepGoing = false;
+    } else {
+      // Execute each requested tool and send the results back to Claude
+      const toolResults = [];
+      for (const toolUse of toolUseBlocks) {
+        console.log(`Claude is calling tool: ${toolUse.name}`, toolUse.input);
+        let result;
+        try {
+          result = await runTool(toolUse.name, toolUse.input);
+        } catch (err) {
+          console.error(`Error running tool ${toolUse.name}:`, err.message);
+          result = { error: err.message };
+        }
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: toolUse.id,
+          content: JSON.stringify(result),
+        });
+      }
+      convo.history.push({ role: 'user', content: toolResults });
+      // Loop continues - Claude will see the tool result and respond again
     }
-  );
-
-  const replyText = response.data.content
-    .filter((block) => block.type === 'text')
-    .map((block) => block.text)
-    .join('\n');
-
-  // Save Claude's reply into history too, so it remembers the conversation
-  convo.history.push({ role: 'assistant', content: replyText });
-
-  // Keep history from growing forever (last 10 messages is plenty for testing)
-  if (convo.history.length > 10) {
-    convo.history = convo.history.slice(-10);
   }
 
-  return replyText;
+  // Keep history from growing forever (last 12 messages is plenty for testing)
+  if (convo.history.length > 12) {
+    convo.history = convo.history.slice(-12);
+  }
+
+  return finalReplyText;
 }
 
 // -----------------------------------------------
