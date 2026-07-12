@@ -112,6 +112,24 @@ app.post('/webhook', async (req, res) => {
         console.log(`Message from ${senderId}: ${userText}`);
 
         const convo = getConversation(senderId);
+        const isFirstMessage = convo.history.length === 0;
+
+        if (isFirstMessage) {
+          try {
+            await sendQuickReplies(
+              senderId,
+              "Hi! 👋 I'm Studio Noma's virtual assistant. What can I help you with?",
+              [
+                { title: '📸 Headshots', payload: 'HEADSHOTS' },
+                { title: '💍 Prenup', payload: 'PRENUP' },
+                { title: '📅 Check a date', payload: 'CHECK_DATE' },
+                { title: '💰 Pricing', payload: 'PRICING' },
+              ]
+            );
+          } catch (err) {
+            console.error('Error sending quick replies:', err.message);
+          }
+        }
 
         // If already handed off, check whether the timeout has expired
         if (convo.handedOff) {
@@ -434,6 +452,28 @@ async function sendMessage(senderId, text) {
     {
       recipient: { id: senderId },
       message: { text },
+    }
+  );
+}
+
+// Sends a message with tappable quick-reply buttons underneath it.
+// options is an array like: [{ title: '📸 Headshots', payload: 'HEADSHOTS' }]
+// When tapped, Messenger sends the button's title back as a normal text
+// message - so no special handling is needed on the receiving end, it
+// flows through the bot exactly like anything the customer typed.
+async function sendQuickReplies(senderId, text, options) {
+  await axios.post(
+    `https://graph.facebook.com/v20.0/me/messages?access_token=${PAGE_ACCESS_TOKEN}`,
+    {
+      recipient: { id: senderId },
+      message: {
+        text,
+        quick_replies: options.map((opt) => ({
+          content_type: 'text',
+          title: opt.title,
+          payload: opt.payload,
+        })),
+      },
     }
   );
 }
