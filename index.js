@@ -208,6 +208,19 @@ async function runTool(toolName, toolInput) {
     return await checkAvailability(toolInput.date);
   }
   if (toolName === 'create_booking') {
+    // Re-check availability right before booking - closes the gap where
+    // two customers ask about the same date within seconds of each other
+    // and both get told "yes" before either actually books.
+    const freshCheck = await checkAvailability(toolInput.date);
+    if (!freshCheck.available) {
+      return {
+        success: false,
+        error: 'date_no_longer_available',
+        message: `Sorry, ${toolInput.date} just got booked by someone else. Please suggest a different date to the customer.`,
+        existingEvents: freshCheck.existingEvents,
+      };
+    }
+
     const result = await createBooking(toolInput);
     if (result.success) {
       await sendAdminAlert(
@@ -312,6 +325,10 @@ and creating bookings.
   make sure those specific details are always included, every time.
 - If create_booking fails or returns an error, do NOT tell the customer
   they're booked. Apologize and say the team will confirm manually.
+- If create_booking returns success: false with error "date_no_longer_available",
+  tell the customer that date just got taken by someone else (this can
+  happen if two people ask at the same time), apologize, and offer to
+  check a different date for them.
 
 IMPORTANT RULES:
 - Pricing above are rough market benchmarks, not locked-in rates — always
