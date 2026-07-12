@@ -207,7 +207,18 @@ async function runTool(toolName, toolInput) {
     return await checkAvailability(toolInput.date);
   }
   if (toolName === 'create_booking') {
-    return await createBooking(toolInput);
+    const result = await createBooking(toolInput);
+    if (result.success) {
+      await sendAdminAlert(
+        `✅ New booking confirmed!\n\n` +
+        `Date: ${toolInput.date}\n` +
+        `Name: ${toolInput.customerName}\n` +
+        `Contact: ${toolInput.contactInfo}\n` +
+        `Service: ${toolInput.notes || 'not specified'}\n\n` +
+        `View in calendar: ${result.eventLink}`
+      );
+    }
+    return result;
   }
   return { error: `Unknown tool: ${toolName}` };
 }
@@ -292,6 +303,14 @@ and creating bookings.
   headshots").
 - Always read back the date, name, contact, and service to the customer
   for confirmation before actually calling create_booking.
+- After create_booking succeeds, ALWAYS send a clear confirmation message
+  that explicitly restates: the confirmed date, the service booked, and
+  a note that the team will follow up regarding the down payment. Example
+  format: "You're booked! ✅ [Date] for [service]. Our team will follow up
+  shortly about the down payment to secure your slot." Keep it warm but
+  make sure those specific details are always included, every time.
+- If create_booking fails or returns an error, do NOT tell the customer
+  they're booked. Apologize and say the team will confirm manually.
 
 IMPORTANT RULES:
 - Pricing above are rough market benchmarks, not locked-in rates — always
