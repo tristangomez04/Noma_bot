@@ -365,9 +365,24 @@ IMPORTANT RULES:
     }
   }
 
-  // Keep history from growing forever (last 12 messages is plenty for testing)
-  if (convo.history.length > 12) {
-    convo.history = convo.history.slice(-12);
+  // Keep history from growing forever, but NEVER cut in the middle of a
+  // tool_use/tool_result exchange - that corrupts the conversation and
+  // causes every future message to fail. Only trim at a safe point: a
+  // message that's a plain user text turn (not a tool_result payload).
+  const MAX_HISTORY = 20;
+  if (convo.history.length > MAX_HISTORY) {
+    let cutIndex = convo.history.length - MAX_HISTORY;
+    while (
+      cutIndex < convo.history.length &&
+      !(convo.history[cutIndex].role === 'user' && typeof convo.history[cutIndex].content === 'string')
+    ) {
+      cutIndex++;
+    }
+    // If we couldn't find a safe cut point, just leave history as-is this
+    // round rather than risk corrupting it.
+    if (cutIndex < convo.history.length) {
+      convo.history = convo.history.slice(cutIndex);
+    }
   }
 
   return finalReplyText;
